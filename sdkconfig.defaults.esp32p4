@@ -1,0 +1,26 @@
+# ESP32-P4: DSI DPI frame buffer lives in PSRAM.
+CONFIG_IDF_EXPERIMENTAL_FEATURES=y
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_HEX=y
+CONFIG_SPIRAM_SPEED_200M=y
+
+# ESP32-P4 rev < 3.0 support (this board reports rev v1.3).
+# IDF master defaults to rev >= 3.1, whose bootloader is rejected by esptool on
+# older silicon ("requires chip revision in range [v3.1 - v3.99]").
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
+CONFIG_ESP32P4_REV_MIN_100=y
+
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+
+# High-speed USB CDC-ACM device (esp_tinyusb)
+CONFIG_TINYUSB_CDC_ENABLED=y
+CONFIG_TINYUSB_CDC_COUNT=1
+CONFIG_TINYUSB_CDC_RX_BUFSIZE=10000
+CONFIG_TINYUSB_CDC_TX_BUFSIZE=4096
+CONFIG_TINYUSB_CDC_EP_BUFSIZE=512
+
+# Primary console on USB-Serial-JTAG so stdin receives the image protocol
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+
+CONFIG_TINYUSB_MODE_DMA=y

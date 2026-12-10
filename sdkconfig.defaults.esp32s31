@@ -1,0 +1,8 @@
+# ESP32-S31: 800x1280 RGB888 frame buffer lives in PSRAM.
+# 250 MHz octal PSRAM + XiP from PSRAM gives the LCD_CAM DMA enough bandwidth
+# for a 68 MHz pixel clock. Drop to 200M if your board's PSRAM is not 250M-rated.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_SPEED_250M=y
+CONFIG_SPIRAM_XIP_FROM_PSRAM=y
+
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y

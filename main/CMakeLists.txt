@@ -1,0 +1,26 @@
+idf_component_register(
+    SRCS
+        "app_main.c"
+        "ui_helloworld.c"
+        "font8x16.c"
+        "font16x32.c"
+        "backlight.c"
+        "image_rx.c"
+        "screen_proto.c"
+        "frame_decode.c"
+        "stream_play.c"
+        "usb_cdc.c"
+        "display_rgb.c"
+        "display_mipi.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        esp_lcd
+        esp_lcd_jd9365
+        esp_hw_support
+        esp_timer
+        esp_driver_ledc
+        esp_mm
+        esp_driver_jpeg
+        espressif__esp_tinyusb
+        espressif__esp_jpeg
+)

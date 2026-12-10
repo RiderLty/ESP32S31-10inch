@@ -1,0 +1,12 @@
+# Build output
+build*/
+sdkconfig
+sdkconfig.old
+
+# Temp
+.tmp/
+
+# Editor / OS
+.vscode/
+.DS_Store
+Thumbs.db
