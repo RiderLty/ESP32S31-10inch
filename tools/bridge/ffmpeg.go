@@ -12,6 +12,7 @@ import (
 	"log"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -21,18 +22,19 @@ const (
 )
 
 type VideoOptions struct {
-	FFmpeg    string   // ffmpeg executable
-	Input     string   // -i value: file, URL, "video=OBS Virtual Camera", /dev/video0 ...
-	Format    string   // -f before -i: dshow, v4l2, gdigrab, x11grab, ... (optional)
-	InputArgs []string // extra args before -i (e.g. -framerate 30 -video_size 1920x1080)
-	Loop      bool     // loop a file input forever
-	Realtime  bool     // -re: read a file at its native speed
-	Crop      string   // ffmpeg crop "w:h:x:y" on the source picture (optional)
-	Rotate    int      // clockwise: 0, 90, 180, 270
-	Fit       string   // pad | fill | stretch
-	FPS       int      // output frame rate (30)
-	Quality   int      // mjpeg -q:v, 2 (best) .. 31
-	ExtraVF   string   // appended to the filter chain (optional)
+	FFmpeg     string        // ffmpeg executable
+	Input      string        // -i value: file, URL, "video=OBS Virtual Camera", /dev/video0 ...
+	Format     string        // -f before -i: dshow, v4l2, gdigrab, x11grab, ... (optional)
+	InputArgs  []string      // extra args before -i (e.g. -framerate 30 -video_size 1920x1080)
+	Loop       bool          // loop a file input forever
+	Realtime   bool          // -re: read a file at its native speed
+	Crop       string        // ffmpeg crop "w:h:x:y" on the source picture (optional)
+	Rotate     int           // clockwise: 0, 90, 180, 270
+	Fit        string        // pad | fill | stretch
+	FPS        int           // output frame rate (30)
+	Quality    int           // mjpeg -q:v, 2 (best) .. 31
+	ExtraVF    string        // appended to the filter chain (optional)
+	InputStall time.Duration // restart ffmpeg if no output frame for this long
 }
 
 // filterChain builds the -vf value.
@@ -102,13 +104,23 @@ func (o *VideoOptions) Args() ([]string, error) {
 }
 
 // RunFFmpeg runs ffmpeg once and calls onFrame for every JPEG.  It returns
-// nil at a clean end of the input.
+// nil at a clean end of the input.  If InputStall is non-zero, a source that
+// produces no JPEG for that long is killed and reported as an error so the
+// caller can restart it (network stream dropped, ffmpeg wedged, etc.).
 func RunFFmpeg(ctx context.Context, o *VideoOptions, onFrame func([]byte)) error {
 	args, err := o.Args()
 	if err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, o.FFmpeg, args...)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var lastFrame atomic.Int64
+	lastFrame.Store(time.Now().UnixNano())
+	var inputStalled atomic.Bool
+
+	cmd := exec.CommandContext(runCtx, o.FFmpeg, args...)
 	childAttrs(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -121,6 +133,30 @@ func RunFFmpeg(ctx context.Context, o *VideoOptions, onFrame func([]byte)) error
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start %s: %w", o.FFmpeg, err)
 	}
+
+	if o.InputStall > 0 {
+		interval := o.InputStall / 2
+		if interval < 100*time.Millisecond {
+			interval = 100 * time.Millisecond
+		}
+		go func() {
+			t := time.NewTicker(interval)
+			defer t.Stop()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case <-t.C:
+					if time.Since(time.Unix(0, lastFrame.Load())) >= o.InputStall {
+						inputStalled.Store(true)
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+	}
+
 	go func() { // forward ffmpeg's own warnings
 		s := bufio.NewScanner(stderr)
 		for s.Scan() {
@@ -138,6 +174,7 @@ func RunFFmpeg(ctx context.Context, o *VideoOptions, onFrame func([]byte)) error
 			}
 			break
 		}
+		lastFrame.Store(time.Now().UnixNano())
 		onFrame(jpg)
 	}
 	_, _ = io.Copy(io.Discard, stdout) // let ffmpeg finish writing
@@ -145,6 +182,8 @@ func RunFFmpeg(ctx context.Context, o *VideoOptions, onFrame func([]byte)) error
 	switch {
 	case ctx.Err() != nil:
 		return ctx.Err()
+	case inputStalled.Load():
+		return fmt.Errorf("input stalled: no frame for %s", o.InputStall)
 	case readErr != nil:
 		return fmt.Errorf("reading ffmpeg output: %w", readErr)
 	case waitErr != nil:

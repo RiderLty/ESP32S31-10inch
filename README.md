@@ -2,7 +2,11 @@
 
 在 **启明云端 WT9932P4-TINY** 上点亮 10.1 寸 MIPI-DSI 屏，并把它做成一块
 **由上位机控制的串口屏**：上位机把 GIF/图片编码成 JPEG 传过来，板子存进
-32MB PSRAM 的帧池，然后按帧间隔**本地播放**。
+32MB PSRAM 的帧池，然后按帧间隔**本地播放**；也可以用 p4bridge 推实时视频（OBS、
+testufo 网页、摄像头、任何 ffmpeg 能读的源）。
+
+> **只想直接用？看 [`docs/USAGE.md`](docs/USAGE.md)** —— 烧录、传图、推流、OBS、
+> testufo、熄屏/唤醒、串口命令、无人值守恢复，全部现成命令都在那里。
 
 ---
 
@@ -165,3 +169,27 @@ SLAVE 模式下会出现「主机写入飞快、设备侧一个字节都收不�
 - 支持 `SHOW`（单张静态图秒显）和 `STOP` 的即时响应
 - 需要更花哨的 UI 时再考虑 LVGL 9：`lv_display_set_flush_cb()` + 直接写帧缓冲，
   务必保持 **RGB565 + 60Hz**
+
+---
+
+## 九、无人值守恢复
+
+固件已经加了两道保护：
+
+- 协议解析器对每条消息有 **3 秒无数据超时**：主机在帧中间被杀死、USB 抖动时，
+  不再永远等半帧，而是重新搜索 `P4SC`；重新启动主机程序即可恢复，不必复位板子。
+- `proto` / `stream` / `play` 任务订阅 Task WDT，并启用
+  `CONFIG_ESP_TASK_WDT_PANIC=y`：JPEG 解码、显示或解析任务卡住超过 5 秒会自动重启。
+
+固件启动默认进入 **待机**：黑屏 + DCS `53h` WRCTRLD `BL=0`（真关背光，不是只有黑色画面），
+串口发 `WAKE`(type 10) 或直接开始推流就会亮屏；`STANDBY`(type 9) 随时熄屏。
+命令行工具：`python tools/p4_cmd.py standby|wake|clear -p COM58`；
+p4bridge 运行中也可以直接在终端输入 `standby` / `wake`。
+
+主机侧 `p4bridge` 增加了 `-input-stall`、`-board-stall`、`-reset-cmd`，可以在板子
+20 秒不释放帧时自动通过 COM36 执行 esptool 复位；完整的 Windows/Linux 部署、
+systemd/NSSM 和独立电源建议见
+[`tools/bridge/README.md`](tools/bridge/README.md#卡死自动恢复无人值守)。
+
+注意：纯软件无法覆盖转发机整机死机或 P4 的 USB/JTAG 外设完全锁死；长期无人值守
+仍建议给 P4 和转发机配 Wi-Fi 智能插座，并在 BIOS 设置来电自启。

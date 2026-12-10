@@ -25,12 +25,17 @@ import (
 )
 
 type config struct {
-	video     VideoOptions
-	port      string
-	mode      string
-	prebuffer int
-	queueLen  int
-	statsIvl  time.Duration
+	video         VideoOptions
+	port          string
+	mode          string
+	prebuffer     int
+	queueLen      int
+	statsIvl      time.Duration
+	boardStall    time.Duration
+	resetCmd      string
+	resetWait     time.Duration
+	standbyOnExit bool
+	console       bool
 }
 
 func main() {
@@ -56,6 +61,12 @@ func main() {
 	flag.IntVar(&c.prebuffer, "prebuffer", 30, "frames the board buffers before playing / after an underrun")
 	flag.IntVar(&c.queueLen, "queue", 60, "host-side frame queue length")
 	flag.DurationVar(&c.statsIvl, "stats", 5*time.Second, "statistics interval (0 = off)")
+	flag.DurationVar(&c.video.InputStall, "input-stall", 15*time.Second, "restart ffmpeg if no input frame for this long (live inputs; 0 = off)")
+	flag.DurationVar(&c.boardStall, "board-stall", 20*time.Second, "reset the board if it releases no frames for this long (0 = off)")
+	flag.StringVar(&c.resetCmd, "reset-cmd", "", "shell command used to reset the board after a stall, e.g. esptool ...")
+	flag.DurationVar(&c.resetWait, "reset-wait", 3*time.Second, "wait after -reset-cmd before reconnecting")
+	flag.BoolVar(&c.standbyOnExit, "standby-on-exit", true, "black the screen (panel off) when p4bridge stops")
+	flag.BoolVar(&c.console, "console", true, "read standby/wake/stop/quit commands from stdin")
 	flag.BoolVar(&listPorts, "list-ports", false, "list serial ports and exit")
 	flag.BoolVar(&dryRun, "dry-run", false, "print the ffmpeg command and exit")
 	flag.Usage = func() {
@@ -93,12 +104,18 @@ func run(c config) error {
 		return err
 	}
 	live := isLive(c)
+	if !live {
+		c.video.InputStall = 0 // a file source may legitimately wait on a full board queue
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
 	q := NewFrameQueue(c.queueLen, live)
 	st := &Stats{}
 	var cur atomic.Pointer[Link]
+	if c.console {
+		go readConsole(ctx, &cur, cancel)
+	}
 
 	log.Printf("input %q (%s mode), %d fps, rotate %d, fit %s, q %d",
 		c.video.Input, map[bool]string{true: "live", false: "file"}[live], c.video.FPS, c.video.Rotate, c.video.Fit, c.video.Quality)
@@ -121,7 +138,7 @@ func isLive(c config) bool {
 	if c.video.Format != "" {
 		return true // capture devices
 	}
-	for _, s := range []string{"rtmp://", "rtmps://", "srt://", "udp://", "rtp://", "rtsp://", "tcp://"} {
+	for _, s := range []string{"rtmp://", "rtmps://", "srt://", "udp://", "rtp://", "rtsp://", "tcp://", "http://", "https://"} {
 		if strings.HasPrefix(strings.ToLower(c.video.Input), s) {
 			return true
 		}
@@ -133,13 +150,23 @@ func isLive(c config) bool {
 // send frames under credit control; on a lost link start over.
 func sessions(ctx context.Context, c config, q *FrameQueue, st *Stats, cur *atomic.Pointer[Link]) error {
 	var pending []byte // popped but not delivered when the link died
+	failures := 0
+	var lastReset time.Time
+
 	for {
 		name := c.port
 		if name == "" {
 			var err error
 			if name, err = FindPort(); err != nil {
-				log.Printf("%v; retrying", err)
-				if sleepCtx(ctx, 2*time.Second) != nil {
+				failures++
+				log.Printf("%v; retrying (%d)", err, failures)
+				if maybeResetBoard(ctx, c, &lastReset, failures,
+					fmt.Errorf("cannot find board: %w", err), false) {
+					failures = 0
+					if sleepCtx(ctx, c.resetWait) != nil {
+						return ctx.Err()
+					}
+				} else if sleepCtx(ctx, 2*time.Second) != nil {
 					return ctx.Err()
 				}
 				continue
@@ -147,17 +174,30 @@ func sessions(ctx context.Context, c config, q *FrameQueue, st *Stats, cur *atom
 		}
 		link, err := OpenLink(name)
 		if err != nil {
-			log.Printf("open %s: %v; retrying", name, err)
-			if sleepCtx(ctx, 2*time.Second) != nil {
+			failures++
+			log.Printf("open %s: %v; retrying (%d)", name, err, failures)
+			if maybeResetBoard(ctx, c, &lastReset, failures,
+				fmt.Errorf("cannot open board: %w", err), false) {
+				failures = 0
+				if sleepCtx(ctx, c.resetWait) != nil {
+					return ctx.Err()
+				}
+			} else if sleepCtx(ctx, 2*time.Second) != nil {
 				return ctx.Err()
 			}
 			continue
 		}
+
 		cur.Store(link)
+		sessionStart := time.Now()
 		err = stream(ctx, c, link, q, st, &pending)
 		cur.Store(nil)
 		if ctx.Err() != nil {
-			_ = link.Stop() // keep the last picture, stop playing
+			if c.standbyOnExit {
+				_ = link.Standby()
+			} else {
+				_ = link.Stop() // keep the last picture, stop playing
+			}
 			time.Sleep(100 * time.Millisecond)
 			link.Close()
 			return ctx.Err()
@@ -166,11 +206,51 @@ func sessions(ctx context.Context, c config, q *FrameQueue, st *Stats, cur *atom
 		if err == nil {
 			return nil // input finished and the board played everything
 		}
-		log.Printf("link to %s lost: %v; reconnecting", name, err)
+
+		// A long healthy session should not count toward startup failures.
+		if time.Since(sessionStart) > 30*time.Second {
+			failures = 0
+		}
+		failures++
+		log.Printf("link to %s lost: %v; reconnecting (%d)", name, err, failures)
+
+		immediate := errors.Is(err, errBoardStalled)
+		if maybeResetBoard(ctx, c, &lastReset, failures, err, immediate) {
+			failures = 0
+			if sleepCtx(ctx, c.resetWait) != nil {
+				return ctx.Err()
+			}
+			continue
+		}
 		if sleepCtx(ctx, time.Second) != nil {
 			return ctx.Err()
 		}
 	}
+}
+
+// maybeResetBoard runs the configured reset command after a board stall (or
+// three consecutive link failures).  A 30 s cooldown prevents a reboot loop
+// if the board never comes back.
+func maybeResetBoard(ctx context.Context, c config, lastReset *time.Time, failures int, reason error, immediate bool) bool {
+	if c.resetCmd == "" {
+		if immediate {
+			log.Printf("board watchdog: %v; set -reset-cmd to enable automatic recovery", reason)
+		}
+		return false
+	}
+	if !immediate && failures < 3 {
+		return false
+	}
+	if time.Since(*lastReset) < 30*time.Second {
+		return false
+	}
+	*lastReset = time.Now()
+	log.Printf("board watchdog: %v; running reset command", reason)
+	if err := runResetCommand(ctx, c.resetCmd); err != nil {
+		log.Printf("reset command failed: %v", err)
+		return false
+	}
+	return true
 }
 
 func stream(ctx context.Context, c config, link *Link, q *FrameQueue, st *Stats, pending *[]byte) error {
@@ -217,7 +297,7 @@ func stream(ctx context.Context, c config, link *Link, q *FrameQueue, st *Stats,
 			}
 			continue
 		}
-		if err := link.WaitCredit(ctx, sent); err != nil {
+		if err := link.WaitCredit(ctx, sent, c.boardStall); err != nil {
 			*pending = f
 			return err
 		}

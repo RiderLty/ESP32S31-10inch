@@ -24,8 +24,10 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_task_wdt.h"
 #include "esp_timer.h"
 
 #include "display_port.h"
@@ -53,6 +55,8 @@ enum {
     MSG_STREAM_START = 6,
     MSG_SFRM = 7,
     MSG_STREAM_END = 8,
+    MSG_STANDBY = 9,
+    MSG_WAKE = 10,
 };
 
 typedef struct {
@@ -67,6 +71,7 @@ static frame_t s_frames[MAX_FRAMES];
 static int s_frame_count;
 static volatile bool s_playing;
 static volatile bool s_stop_request;
+static volatile bool s_standby;
 static SemaphoreHandle_t s_reply_lock;
 
 static const display_canvas_t *canvas(void)
@@ -152,6 +157,8 @@ static void play_task(void *arg)
     int done = 0;
     play_stats_t st = { 0 };
 
+    esp_task_wdt_add(NULL);
+
     /* Frame i is due at t0 + sum(delay[0..i-1]); the schedule runs across
      * loop boundaries so a looping GIF has no hiccup at the wrap. */
     int64_t t0 = esp_timer_get_time();
@@ -159,7 +166,9 @@ static void play_task(void *arg)
     st.t_start = t0;
 
     while (!s_stop_request && (loops == 0 || done < loops)) {
+        esp_task_wdt_reset();
         for (int i = 0; i < s_frame_count && !s_stop_request; i++) {
+            esp_task_wdt_reset();
             const frame_t *f = &s_frames[i];
 
             int64_t tw = esp_timer_get_time();
@@ -203,6 +212,7 @@ static void play_task(void *arg)
 
     s_playing = false;
     screen_reply("EVT done\n");
+    esp_task_wdt_delete(NULL);
     vTaskDelete(NULL);
 }
 
@@ -235,66 +245,113 @@ static void start_play(uint16_t loops)
 /* Parser                                                                    */
 /* ------------------------------------------------------------------------- */
 
-static void read_exact(uint8_t *buf, size_t len)
+/* A host that is killed mid-frame must not leave the parser waiting forever
+ * (and swallowing the next session's STREAM_START as frame payload).  3 s of
+ * *inactivity* is far longer than a 384 KB frame at USB HS speed. */
+#define RX_TIMEOUT_US (3 * 1000 * 1000)
+
+static bool read_exact(uint8_t *buf, size_t len)
 {
     size_t got = 0;
+    int64_t last = esp_timer_get_time();
     while (got < len) {
+        esp_task_wdt_reset();
         int n = transport_read_raw(buf + got, len - got);
         if (n > 0) {
             got += (size_t)n;
+            last = esp_timer_get_time();
         } else {
+            if (esp_timer_get_time() - last > RX_TIMEOUT_US) {
+                ESP_LOGW(TAG, "rx timeout (%u/%u bytes)", (unsigned)got, (unsigned)len);
+                return false;
+            }
             vTaskDelay(1);
         }
     }
+    return true;
 }
 
 /* Skip a payload we do not keep, so the byte stream stays in sync. */
-static void drain(uint32_t len)
+static bool drain(uint32_t len)
 {
     uint8_t skip[256];
     while (len) {
         uint32_t chunk = len > sizeof(skip) ? sizeof(skip) : len;
-        read_exact(skip, chunk);
+        if (!read_exact(skip, chunk)) {
+            return false;
+        }
         len -= chunk;
     }
+    return true;
 }
 
-static void handle_frame(uint32_t len)
+static bool skip_small_payload(uint32_t len)
+{
+    if (len == 0) {
+        return true;
+    }
+    if (len > 64) {
+        ESP_LOGW(TAG, "implausible payload length %u, resyncing", (unsigned)len);
+        return false;
+    }
+    return drain(len);
+}
+
+static bool handle_frame(uint32_t len)
 {
     if (len < 2) {
-        return;
+        return skip_small_payload(len);
     }
     uint32_t jpg_len = len - 2;
     uint8_t hdr[2];
-    read_exact(hdr, sizeof(hdr));
+    if (!read_exact(hdr, sizeof(hdr))) {
+        return false;
+    }
     uint16_t delay_ms = (uint16_t)(hdr[0] | (hdr[1] << 8));
 
     if (s_frame_count >= MAX_FRAMES || s_pool_used + jpg_len > POOL_SIZE) {
         ESP_LOGW(TAG, "frame pool full (%d frames, %u bytes)", s_frame_count, (unsigned)s_pool_used);
-        drain(jpg_len);
-        return;
+        return drain(jpg_len);
     }
 
     uint8_t *dst = s_pool + s_pool_used;
-    read_exact(dst, jpg_len);
+    if (!read_exact(dst, jpg_len)) {
+        return false;
+    }
     s_frames[s_frame_count].offset = (uint32_t)s_pool_used;
     s_frames[s_frame_count].size = jpg_len;
     s_frames[s_frame_count].delay_ms = delay_ms;
     s_frame_count++;
     /* Keep every frame 64-byte aligned (cheap, and friendly to the DMA). */
     s_pool_used = (s_pool_used + jpg_len + 63) & ~(size_t)63;
+    return true;
 }
 
-static void handle_stream_frame(uint16_t seq, uint32_t len)
+static bool handle_stream_frame(uint16_t seq, uint32_t len)
 {
+    if (len == 0 || len > stream_max_frame_len()) {
+        /* Do not drain an untrusted length; return to magic scanning. */
+        ESP_LOGW(TAG, "bad SFRM length %u, resyncing", (unsigned)len);
+        stream_frame_reject(seq);
+        return true;
+    }
+
     uint8_t *slot = stream_frame_begin(len);
     if (slot == NULL) {
-        drain(len);
+        if (!drain(len)) {
+            return false;
+        }
         stream_frame_reject(seq);
-        return;
+        return true;
     }
-    read_exact(slot, len);
+    if (!read_exact(slot, len)) {
+        /* The frame was not committed, so the slot can be reused.  Count it as
+         * consumed so the host's credit accounting does not stall forever. */
+        stream_frame_reject(seq);
+        return false;
+    }
     stream_frame_commit(seq, len);
+    return true;
 }
 
 /* Frame pool mode and stream mode share the PSRAM pool: entering one ends
@@ -318,11 +375,54 @@ static void clear_screen(void)
     }
 }
 
+static void set_standby(bool standby, bool notify)
+{
+    if (standby) {
+        if (s_standby) {
+            return;
+        }
+        /* Stop local GIF playback, but leave an active stream consumer alone:
+         * it keeps handing slots back, so the host's CR credits never stall.
+         * Decoding a JPEG whose scanout is blanked is harmless. */
+        stop_play();
+        s_standby = true;
+        esp_err_t err = display_standby(true);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "display standby failed: %s", esp_err_to_name(err));
+        }
+    } else {
+        if (!s_standby) {
+            return;
+        }
+        s_standby = false;
+        esp_err_t err = display_standby(false);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "display wake failed: %s", esp_err_to_name(err));
+        }
+    }
+    if (notify) {
+        screen_reply(standby ? "EVT standby\n" : "EVT wake\n");
+    }
+}
+
+static void wake_display(void)
+{
+    set_standby(false, true);
+}
+
+bool screen_proto_in_standby(void)
+{
+    return s_standby;
+}
+
 static void proto_task(void *arg)
 {
     (void)arg;
     char win[4] = { 0 };
+    esp_task_wdt_add(NULL);
+
     for (;;) {
+        esp_task_wdt_reset();
         uint8_t b;
         int n = transport_read_raw(&b, 1);
         if (n != 1) {
@@ -337,23 +437,31 @@ static void proto_task(void *arg)
         memset(win, 0, sizeof(win));
 
         uint8_t hdr[7];
-        read_exact(hdr, sizeof(hdr));
+        if (!read_exact(hdr, sizeof(hdr))) {
+            continue;   /* resync on the next P4SC */
+        }
         uint8_t type = hdr[0];
         uint16_t seq = (uint16_t)(hdr[1] | (hdr[2] << 8));
         uint32_t len = (uint32_t)hdr[3] | ((uint32_t)hdr[4] << 8) | ((uint32_t)hdr[5] << 16) | ((uint32_t)hdr[6] << 24);
 
         switch (type) {
         case MSG_SFRM:
-            handle_stream_frame(seq, len);
+            if (!handle_stream_frame(seq, len)) {
+                ESP_LOGW(TAG, "SFRM interrupted, resyncing");
+            }
             continue;   /* flow control is the CR line, no OK per frame */
         case MSG_STREAM_START: {
+            if (len != 6) {
+                ESP_LOGW(TAG, "bad STREAM_START length %u, resyncing", (unsigned)len);
+                continue;
+            }
             uint8_t p[6] = { 0 };
-            read_exact(p, len < sizeof(p) ? len : sizeof(p));
-            if (len > sizeof(p)) {
-                drain(len - sizeof(p));
+            if (!read_exact(p, sizeof(p))) {
+                continue;
             }
             uint32_t interval_us = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
             uint16_t prebuffer = (uint16_t)(p[4] | (p[5] << 8));
+            wake_display();
             stop_play();
             s_frame_count = 0;   /* the stream overwrites the pool */
             s_pool_used = 0;
@@ -361,38 +469,80 @@ static void proto_task(void *arg)
             continue;   /* stream_start() sent its own OK + CR */
         }
         case MSG_STREAM_END:
+            if (!skip_small_payload(len)) {
+                continue;
+            }
             stream_end();
             break;
         case MSG_FRM:
+            if (len < 2 || len > POOL_SIZE) {
+                ESP_LOGW(TAG, "bad FRM length %u, resyncing", (unsigned)len);
+                continue;
+            }
+            wake_display();
             if (stream_active()) {
                 stream_stop();
             }
-            handle_frame(len);
+            if (!handle_frame(len)) {
+                ESP_LOGW(TAG, "FRM interrupted, resyncing");
+                continue;
+            }
             break;
         case MSG_PLAY: {
             uint8_t p[2] = { 0, 0 };
-            if (len >= 2) {
-                read_exact(p, 2);
+            if (len == 2) {
+                if (!read_exact(p, sizeof(p))) {
+                    continue;
+                }
+            } else if (len != 0) {
+                if (!skip_small_payload(len)) {
+                    continue;
+                }
             }
             uint16_t loops = (uint16_t)(p[0] | (p[1] << 8));
+            wake_display();
             stream_stop();
             start_play(loops);
             break;
         }
         case MSG_STOP:
+            if (!skip_small_payload(len)) {
+                continue;
+            }
             stop_all();
             break;
         case MSG_CLEAR:
+            if (!skip_small_payload(len)) {
+                continue;
+            }
             stop_all();
             clear_screen();
             break;
         case MSG_RESET:
             /* Forget all uploaded frames (send before uploading a new GIF). */
+            if (!skip_small_payload(len)) {
+                continue;
+            }
             stop_all();
             s_frame_count = 0;
             s_pool_used = 0;
             break;
+        case MSG_STANDBY:
+            if (!skip_small_payload(len)) {
+                continue;
+            }
+            set_standby(true, true);
+            break;
+        case MSG_WAKE:
+            if (!skip_small_payload(len)) {
+                continue;
+            }
+            wake_display();
+            break;
         default:
+            if (!skip_small_payload(len)) {
+                continue;
+            }
             break;
         }
 
@@ -422,4 +572,9 @@ void screen_proto_start(void)
 size_t screen_pool_free(void)
 {
     return POOL_SIZE - s_pool_used;
+}
+
+void screen_proto_standby(void)
+{
+    set_standby(true, false);
 }

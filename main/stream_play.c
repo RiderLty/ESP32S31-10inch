@@ -15,6 +15,7 @@
 #include "freertos/task.h"
 
 #include "esp_log.h"
+#include "esp_task_wdt.h"
 #include "esp_timer.h"
 
 #include "display_port.h"
@@ -102,6 +103,11 @@ bool stream_active(void)
     return s_active;
 }
 
+uint32_t stream_max_frame_len(void)
+{
+    return SLOT_BYTES;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Consumer                                                                  */
 /* ------------------------------------------------------------------------- */
@@ -109,12 +115,19 @@ bool stream_active(void)
 static void sleep_until(int64_t t_us)
 {
     for (;;) {
+        esp_task_wdt_reset();
         int64_t left = t_us - esp_timer_get_time();
         if (left <= 0 || s_stop) {
             return;
         }
         if (left >= 2000) {
-            vTaskDelay(pdMS_TO_TICKS((uint32_t)(left / 1000) - 1));
+            uint32_t ms = (uint32_t)(left / 1000) - 1;
+            /* Keep feeding the task WDT even for a GIF frame with a very long
+             * delay; do not sleep for the whole delay in one call. */
+            if (ms > 1000) {
+                ms = 1000;
+            }
+            vTaskDelay(pdMS_TO_TICKS(ms));
         } else {
             taskYIELD();
         }
@@ -148,10 +161,16 @@ static void stream_task(void *arg)
     bool stall_reported = false;
     int64_t next = 0;
 
+    /* If JPEG decode / display present deadlocks, stop feeding the task WDT so
+     * CONFIG_ESP_TASK_WDT_PANIC reboots the whole board instead of freezing
+     * forever on the last frame. */
+    esp_task_wdt_add(NULL);
+
     memset(&s_st, 0, sizeof(s_st));
     s_st.period_start = esp_timer_get_time();
 
     while (!s_stop) {
+        esp_task_wdt_reset();
         int64_t now = esp_timer_get_time();
         uint32_t avail = buffered();
         stats_tick(now, false);
@@ -237,6 +256,7 @@ static void stream_task(void *arg)
     s_active = false;
     s_task = NULL;
     s_task_running = false;
+    esp_task_wdt_delete(NULL);
     vTaskDelete(NULL);
 }
 

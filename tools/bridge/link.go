@@ -26,9 +26,15 @@ const (
 	msgStreamStart = 6
 	msgSFRM        = 7
 	msgStreamEnd   = 8
+	msgStandby     = 9
+	msgWake        = 10
 )
 
-var errLinkClosed = errors.New("device link closed")
+var (
+	errLinkClosed   = errors.New("device link closed")
+	errBoardStalled = errors.New("board stopped releasing frames")
+	errStartTimeout = errors.New("no reply to STREAM_START")
+)
 
 // FindPort returns the serial port of the board (VID 303A, PID 4001).
 func FindPort() (string, error) {
@@ -247,7 +253,7 @@ func (l *Link) StartStream(ctx context.Context, interval time.Duration, prebuffe
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-time.After(3 * time.Second):
-		return errors.New("no reply to STREAM_START (old firmware?)")
+		return errStartTimeout
 	}
 }
 
@@ -273,10 +279,28 @@ func (l *Link) LastStats() string {
 }
 
 // WaitCredit blocks until frame number `sent` may be sent
-// (sent - consumed < slots).
-func (l *Link) WaitCredit(ctx context.Context, sent uint32) error {
-	warn := time.NewTimer(10 * time.Second)
+// (sent - consumed < slots).  If stall is non-zero and the board releases no
+// frame for that long, errBoardStalled is returned so the caller can reset it.
+func (l *Link) WaitCredit(ctx context.Context, sent uint32, stall time.Duration) error {
+	warn := time.NewTicker(10 * time.Second)
 	defer warn.Stop()
+
+	var check <-chan time.Time
+	var ticker *time.Ticker
+	if stall > 0 {
+		interval := stall / 2
+		if interval > time.Second {
+			interval = time.Second
+		}
+		if interval < 100*time.Millisecond {
+			interval = 100 * time.Millisecond
+		}
+		ticker = time.NewTicker(interval)
+		defer ticker.Stop()
+		check = ticker.C
+	}
+	last := time.Now()
+
 	for {
 		l.mu.Lock()
 		free := sent-l.consumed < l.slots
@@ -286,12 +310,17 @@ func (l *Link) WaitCredit(ctx context.Context, sent uint32) error {
 		}
 		select {
 		case <-l.credit:
+			last = time.Now()
 		case <-l.dead:
 			return errLinkClosed
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-warn.C:
 			log.Printf("board has not released a frame for 10 s (sent %d, consumed %d)", sent, l.Consumed())
+		case <-check:
+			if stall > 0 && time.Since(last) >= stall {
+				return errBoardStalled
+			}
 		}
 	}
 }
@@ -306,3 +335,10 @@ func (l *Link) EndStream(seq uint16) error { return l.send(msgStreamEnd, seq, ni
 
 // Stop stops playback immediately (picture stays).
 func (l *Link) Stop() error { return l.send(msgStop, 0, nil) }
+
+// Standby blacks the screen and sends panel DISPOFF / turns the RGB backlight
+// off.  STREAM_START/PLAY/FRM automatically wake the panel again.
+func (l *Link) Standby() error { return l.send(msgStandby, 0, nil) }
+
+// Wake switches the panel back on (it was kept black by Standby).
+func (l *Link) Wake() error { return l.send(msgWake, 0, nil) }

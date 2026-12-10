@@ -2,3 +2,7 @@
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 CONFIG_FREERTOS_HZ=1000
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# Reboot instead of only logging if a task/watchdog feed stalls.  The stream
+# and protocol tasks also subscribe to the TWDT for decoder/parser deadlocks.
+CONFIG_ESP_TASK_WDT_PANIC=y

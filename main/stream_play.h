@@ -22,6 +22,10 @@ bool stream_active(void);
  *  "OK 6 <seq> slots=.. slot_bytes=.." + the initial "CR 0 <slots>". */
 void stream_start(uint16_t seq, uint32_t frame_interval_us, uint16_t prebuffer_frames);
 
+/** Maximum accepted SFRM payload (JPEG bytes); larger lengths are protocol
+ *  errors and must not be drained blindly. */
+uint32_t stream_max_frame_len(void);
+
 /** SFRM step 1: slot to read `len` JPEG bytes into, or NULL if the frame must
  *  be drained and dropped (no stream, too big, host ignored its credits). */
 uint8_t *stream_frame_begin(uint32_t len);

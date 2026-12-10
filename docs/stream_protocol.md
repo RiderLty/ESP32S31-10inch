@@ -10,6 +10,9 @@
 ```
 
 设备在字节流里搜索 `P4SC` 进行同步，因此主机重启、半帧残留都能自动恢复。
+收到 `P4SC` 后，如果 payload 连续 **3 秒**没有新字节，固件会放弃这条消息并重新搜索
+`P4SC`（不会再按不可信的 `len` 阻塞读取）。因此主机在帧中间被杀掉后，重新运行
+主机程序即可恢复；不需要复位板子。主机应重新发一次 `STREAM_START`，不要假设旧流还在。
 
 | type | 名称 | payload | 设备回复 |
 |---|---|---|---|
@@ -21,10 +24,31 @@
 | **6** | **STREAM_START** | u32 frame_interval_us, u16 prebuffer_frames | `OK ... slots=<n> slot_bytes=<b>` |
 | **7** | **SFRM** | JPEG（整帧，800×1280，baseline） | 无逐帧回复，见 `CR` |
 | **8** | **STREAM_END** | — | `OK`；缓冲播完后 `EVT stream_done` |
+| **9** | **STANDBY** | — | `EVT standby` + `OK`（清屏、DCS DISPOFF、面板背光 BL=0） |
+| **10** | **WAKE** | — | `EVT wake` + `OK`（DCS DISPON、背光 BL=1、亮度 51h=FF） |
 
 type 1–5 是"帧池模式"（先上传再播放，`tools/send_gif.py` 使用），type 6–8 是"流式模式"
 （`tools/bridge` 使用）。两种模式共用 24 MB PSRAM，互斥：STREAM_START 会停止帧池播放并清空帧池，
 PLAY/RESET/CLEAR 会停止流式播放。
+
+STANDBY 之后的第一次 STREAM_START / PLAY / FRM 会自动 WAKE，不需要先显式发 WAKE。
+STANDBY 不会中断正在进行的流：设备仍解码并回 `CR`，只是面板不显示，所以恢复是瞬时的。
+
+### 1.1 背光与待机
+
+这块 10.1" 模组（WX101BH020I-40Z）的背光是 **模组自带 32 颗 LED + JD9365 内部背光驱动**，
+15P FFC 上没有独立的背光使能脚，P4 板上 `PIN_LCD_BK = -1`。软件能做的两级：
+
+| 手段 | 效果 |
+|---|---|
+| DCS `28h` DISPOFF | LCD 不扫描，但背光仍亮，黑屏会发灰、依旧显眼 |
+| DCS `53h` WRCTRLD，`BL=0`（D2） | **切断模组背光电路**，面板真正全黑；`BCTRL`(D5)=1 保持亮度块使能 |
+| DCS `51h` WRDISBV | 亮度 00h–FFh；待机前写 FF，唤醒后立即满亮度 |
+
+STANDBY 会依次：清两帧缓冲 → `53h=0x20`（BL off）→ `28h`。WAKE 反向：`29h` → `51h=FF` → `53h=0x24`。
+
+> 注意：厂商初始化表里的 `0x51/0x53/0x55` 位于 page `0x02` 的寄存器空间，和这里的
+> DCS 命令不是同一组，互不影响。
 
 ## 2. 流式模式
 

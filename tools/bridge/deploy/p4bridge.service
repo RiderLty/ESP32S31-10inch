@@ -1,0 +1,25 @@
+[Unit]
+Description=p4bridge: HTTP MJPEG -> ESP32-P4 USB CDC
+After=network-online.target
+Wants=network-online.target
+# Do not give up after repeated board resets.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# Adjust user/paths/URL for the machine.
+User=pi
+ExecStart=/usr/local/bin/p4bridge \
+  -f mpjpeg \
+  -i http://127.0.0.1:8080/stream \
+  -rotate 90 -fit fill -q 5 \
+  -board-stall 20s \
+  -input-stall 15s \
+  -reset-cmd "/usr/local/bin/reset-p4.sh"
+Restart=always
+RestartSec=2
+KillSignal=SIGINT
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

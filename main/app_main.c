@@ -5,6 +5,8 @@
  * panel and hands back a CPU-writable RGB565 canvas plus a flush helper.
  * Everything below is panel-agnostic.
  */
+#include <string.h>
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -37,6 +39,13 @@ void app_main(void)
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 
+#if LCD_SERIAL_IMAGE && LCD_SERIAL_STANDBY
+    /* Host-controlled display: stay black/unlit until a stream or WAKE arrives.
+     * This avoids the bright boot UI being visible in a dark room. */
+    ESP_LOGI(TAG, "serial standby: black screen, panel off");
+    memset(canvas->fb, 0, canvas->bytes);
+    ESP_ERROR_CHECK(display_flush_region(0, 0, (int)canvas->width, (int)canvas->height));
+#else
     ESP_LOGI(TAG, "drawing UI...");
 #if LCD_TEST_BLACK
     /* Backlight vs LCD test: a uniform black screen shows nothing but the
@@ -59,6 +68,7 @@ void app_main(void)
         display_backlight_set((uint8_t)level);
         vTaskDelay(pdMS_TO_TICKS(25));
     }
+#endif
 
 #if LCD_SERIAL_IMAGE
     /* Serial-screen mode: the host owns the picture from now on. */
@@ -67,6 +77,9 @@ void app_main(void)
     usb_cdc_start();
 #endif
     screen_proto_start();
+#if LCD_SERIAL_STANDBY
+    screen_proto_standby();
+#endif
     image_rx_start();
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(1000));

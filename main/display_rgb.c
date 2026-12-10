@@ -10,6 +10,7 @@
 #if CONFIG_IDF_TARGET_ESP32S31
 
 #include <stdlib.h>
+#include <string.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -38,6 +39,19 @@ const char *display_name(void)
 esp_err_t display_backlight_set(uint8_t percent)
 {
     return backlight_set(percent);
+}
+
+esp_err_t display_standby(bool standby)
+{
+    if (standby) {
+        if (s_canvas.fb != NULL) {
+            memset(s_canvas.fb, 0, s_canvas.bytes);
+            ESP_RETURN_ON_ERROR(display_flush_region(0, 0, (int)s_canvas.width, (int)s_canvas.height),
+                                TAG, "clear for standby");
+        }
+        return display_backlight_set(0);
+    }
+    return display_backlight_set(100);
 }
 
 esp_err_t display_init(void)

@@ -10,6 +10,7 @@
 #if SOC_MIPI_DSI_SUPPORTED
 
 #include <stdlib.h>
+#include <string.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -25,6 +26,7 @@
 #include "esp_heap_caps.h"
 #include "esp_ldo_regulator.h"
 #include "esp_lcd_mipi_dsi.h"
+#include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
 
@@ -124,6 +126,66 @@ const char *display_name(void)
 esp_err_t display_backlight_set(uint8_t percent)
 {
     return backlight_set(percent);
+}
+
+/* JD9365 DCS commands used for the panel's own backlight.  They are separate
+ * from the vendor init table: 51h/53h/55h inside that table live in page 0x02
+ * (manufacturer register space), while these are the standard DCS commands in
+ * page 0.  WRCTRLD bit2 (BL) cuts the module's backlight circuit outright. */
+#define JD_DCS_WRDISBV  0x51
+#define JD_DCS_WRCTRLD  0x53
+
+static esp_err_t panel_backlight(bool on)
+{
+    if (s_dbi_io == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (on) {
+        ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(s_dbi_io, JD_DCS_WRDISBV,
+                                                      (uint8_t[]) { LCD_PANEL_BL_LEVEL }, 1),
+                            TAG, "panel brightness");
+        return esp_lcd_panel_io_tx_param(s_dbi_io, JD_DCS_WRCTRLD,
+                                         (uint8_t[]) { LCD_PANEL_BL_ON_VALUE }, 1);
+    }
+    return esp_lcd_panel_io_tx_param(s_dbi_io, JD_DCS_WRCTRLD,
+                                     (uint8_t[]) { LCD_PANEL_BL_OFF_VALUE }, 1);
+}
+
+esp_err_t display_standby(bool standby)
+{
+    if (s_panel == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (standby) {
+        /* Leave a black frame in both buffers so DISPON on wake never flashes
+         * the old picture, then cut the backlight and blank the LCD. */
+        if (s_canvas.fb != NULL) {
+            if (s_double) {
+                memset(s_fbs[0], 0, s_canvas.bytes);
+                memset(s_fbs[1], 0, s_canvas.bytes);
+                ESP_RETURN_ON_ERROR(esp_cache_msync(s_fbs[0], s_canvas.bytes,
+                                                    ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED),
+                                    TAG, "sync fb0");
+                ESP_RETURN_ON_ERROR(esp_cache_msync(s_fbs[1], s_canvas.bytes,
+                                                    ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED),
+                                    TAG, "sync fb1");
+            } else {
+                memset(s_canvas.fb, 0, s_canvas.bytes);
+                ESP_RETURN_ON_ERROR(esp_cache_msync(s_canvas.fb, s_canvas.bytes,
+                                                    ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED),
+                                    TAG, "sync fb");
+            }
+        }
+        esp_err_t bl = panel_backlight(false);
+        if (bl != ESP_OK) {
+            ESP_LOGW(TAG, "panel backlight off failed: %s", esp_err_to_name(bl));
+        }
+        return esp_lcd_panel_disp_on_off(s_panel, false);
+    }
+
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(s_panel, true), TAG, "DISPON");
+    return panel_backlight(true);
 }
 
 /* VDD_MIPI_DPHY must be 2.5 V; on P4 it is normally fed by the internal LDO. */

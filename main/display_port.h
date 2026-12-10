@@ -31,6 +31,11 @@ const display_canvas_t *display_canvas(void);
 /** Backlight brightness, 0..100 %%. */
 esp_err_t display_backlight_set(uint8_t percent);
 
+/** Enter/leave standby.  Both ports go dark: the frame buffers are cleared and
+ *  the backlight is switched off (MIPI: DCS 53h WRCTRLD BL=0, which cuts the
+ *  panel's own LED driver; RGB: the backlight GPIO). */
+esp_err_t display_standby(bool standby);
+
 /** Write back / copy a dirty frame buffer region to the panel. */
 esp_err_t display_flush_region(int x, int y, int w, int h);
 

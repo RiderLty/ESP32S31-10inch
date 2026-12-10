@@ -123,6 +123,21 @@
 #define LCD_UI_ANIMATE       1
 #endif
 
+/* Panel backlight (JD9365 internal LED driver on this module).
+ *   DCS 53h WRCTRLD: BCTRL (bit5) = brightness block on, BL (bit2) = backlight
+ *   circuit on/off, DD (bit3) = dimming.  Times out the module's boost driver,
+ *   which is the only software path to really switch the LEDs off: the backlight
+ *   rail has no GPIO on the P4 board (PIN_LCD_BK == -1). */
+#ifndef LCD_PANEL_BL_ON_VALUE
+#define LCD_PANEL_BL_ON_VALUE  0x24   /* BCTRL=1, DD=0, BL=1 */
+#endif
+#ifndef LCD_PANEL_BL_OFF_VALUE
+#define LCD_PANEL_BL_OFF_VALUE 0x20   /* BCTRL=1, DD=0, BL=0 */
+#endif
+#ifndef LCD_PANEL_BL_LEVEL
+#define LCD_PANEL_BL_LEVEL     0xFF   /* DCS 51h brightness, 00h..FFh */
+#endif
+
 /* Bring-up: fill the panel with black after init (backlight vs LCD test). */
 #ifndef LCD_TEST_BLACK
 #define LCD_TEST_BLACK       0
@@ -132,6 +147,14 @@
  * console port (see main/image_rx.c and tools/send_image.py). */
 #ifndef LCD_SERIAL_IMAGE
 #define LCD_SERIAL_IMAGE     1
+#endif
+
+/* Boot directly into standby instead of the bright hello-world UI.  The frame
+ * buffers are cleared, the panel gets DCS DISPOFF and WRCTRLD BL=0 (the JD9365
+ * cuts the module's own backlight circuit), until the host starts a stream or
+ * sends WAKE. */
+#ifndef LCD_SERIAL_STANDBY
+#define LCD_SERIAL_STANDBY   1
 #endif
 
 /* Animation update interval.  The panel scans at 60 Hz; 33 ms gives 30 fps. */
